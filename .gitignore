@@ -22,3 +22,13 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# --- Python / Flask Backend ---
+.env
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.db
+instance/
