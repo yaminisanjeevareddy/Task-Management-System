@@ -25,7 +25,7 @@ CORS(app)  # Allow requests from Next.js frontend
 # --- Database Configuration---
 database_url = URL.create(
     drivername="postgresql+psycopg",
-    username=os.getenv("DB_USER"),
+    username=os.getenv("User_name"),
     password=os.getenv("DB_PASSWORD"),
     host=os.getenv("DB_HOST"),
     port=int(os.getenv("DB_PORT", 5432)),
@@ -146,10 +146,20 @@ def refresh():
     }), 200
 
 
+
 # --- Create Database Tables ---
 with app.app_context():
     db.create_all()
 
+from taskroute import register_task_routes,configure_db
+
+# --- Create Database Tables ---
+with app.app_context():
+    db.create_all()
+
+
+configure_db(app)
+register_task_routes(app)
 
 # --- Run App ---
 if __name__ == "__main__":
