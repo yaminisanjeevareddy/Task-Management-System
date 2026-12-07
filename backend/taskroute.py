@@ -1,173 +1,183 @@
-import os
-from datetime import datetime
+
 from flask import request, jsonify
-from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import func, or_
-from sqlalchemy.engine import URL
+from flask_jwt_extended import jwt_required, get_jwt_identity, get_jwt
+from sqlalchemy import or_
 
-db = SQLAlchemy()
-
-
-def configure_db(app):
-    db_url = URL.create(
-        drivername="postgresql+psycopg",
-        username=os.getenv("User_name"),
-        password=os.getenv("DB_PASSWORD"),
-        host=os.getenv("DB_HOST"),
-        port=int(os.getenv("DB_PORT", 5432)),
-        database=os.getenv("DB_NAME"),
-    )
-    app.config["SQLALCHEMY_DATABASE_URI"] = db_url
-    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-    db.init_app(app)
-
-
-class Task(db.Model):
-    __tablename__ = "tasks"
-
-    task_id = db.Column(db.Integer, primary_key=True)
-    title = db.Column(db.String(255), nullable=False)
-    description = db.Column(db.Text, default="")
-    status = db.Column(db.String(50), default="Todo")
-    priority = db.Column(db.String(50), default="Normal")
-    due_date = db.Column(db.Date, nullable=True)
-    created_at = db.Column(db.DateTime, default=datetime.now)
-
-    def to_dict(self):
-        return {
-            "task_id": self.task_id,
-            "title": self.title,
-            "description": self.description,
-            "status": self.status,
-            "priority": self.priority,
-            "due_date": str(self.due_date) if self.due_date else None,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-        }
+from database.models import db, Task, User
 
 
 def register_task_routes(app):
-    # 1. GET ALL TASKS (WITH SEARCH, FILTERS & SORTING)
-    @app.route("/tasks", methods=["GET"])
-    def get_tasks():
-        status = request.args.get("status", "").strip()
-        priority = request.args.get("priority", "").strip()
-        search = request.args.get("search", "").strip()
-        due_date = request.args.get("due_date", "").strip()
-        sort_by = request.args.get("sort_by", "created_at").strip()
-        order = request.args.get("order", "desc").strip().lower()
 
-        try:
-            query = db.select(Task)
+    def is_manager():
+        return get_jwt().get("role") == "PROJECT_MANAGER"
 
-            # Filter by status (ignore if frontend sends "all")
-            if status and status.lower() != "all":
-                query = query.where(func.lower(Task.status) == status.lower())
+    # GET TEAM MEMBERS
+    @app.route("/members", methods=["GET"])
+    @jwt_required()
+    def get_members():
 
-            # Filter by priority (ignore if frontend sends "all")
-            if priority and priority.lower() != "all":
-                query = query.where(func.lower(Task.priority) == priority.lower())
+        if not is_manager():
+            return jsonify({"error": "Manager access required"}), 403
 
-            # Filter by exact due_date (YYYY-MM-DD)
-            if due_date:
-                query = query.where(Task.due_date == due_date)
+        members = User.query.filter_by(role="MEMBER").all()
 
-            # Case-insensitive search across title and description
-            if search:
-                search_pattern = f"%{search}%"
-                query = query.where(
-                    or_(
-                        Task.title.ilike(search_pattern),
-                        Task.description.ilike(search_pattern),
-                    )
-                )
-
-            # Dynamic sorting
-            sort_columns = {
-                "created_at": Task.created_at,
-                "due_date": Task.due_date,
-                "title": Task.title,
-                "priority": Task.priority,
-                "status": Task.status,
+        return jsonify([
+            {
+                "user_id": m.user_id,
+                "name": m.name,
+                "email": m.email
             }
-            sort_col = sort_columns.get(sort_by, Task.created_at)
-            query = query.order_by(
-                sort_col.asc() if order == "asc" else sort_col.desc()
+            for m in members
+        ]), 200
+
+    # GET TASKS
+    @app.route("/tasks", methods=["GET"])
+    @jwt_required()
+    def get_tasks():
+
+        user_id = int(get_jwt_identity())
+
+        if is_manager():
+            query = Task.query.filter_by(assigned_by=user_id)
+        else:
+            query = Task.query.filter_by(assigned_to=user_id)
+
+        search = request.args.get("search", "").strip()
+
+        if search:
+            query = query.join(
+                User, Task.assigned_to == User.user_id
+            ).filter(
+                or_(
+                    Task.title.ilike(f"%{search}%"),
+                    User.name.ilike(f"%{search}%")
+                )
             )
 
-            tasks = db.session.execute(query).scalars().all()
-            return jsonify([t.to_dict() for t in tasks]), 200
+        tasks = query.order_by(Task.created_at.desc()).all()
 
-        except Exception as e:
-            print("GET /tasks error:", e)
-            return jsonify({"error": str(e)}), 500
+        return jsonify([
+            {
+                "task_id": t.task_id,
+                "title": t.title,
+                "description": t.description,
+                "category": t.category,
+                "status": t.status,
+                "priority": t.priority,
+                "progress": t.progress,
+                "due_date": str(t.due_date) if t.due_date else None,
+                "assigned_to": t.assigned_to,
+                "assigned_by": t.assigned_by,
+                "member_name": t.assignee.name,
+                "member_email": t.assignee.email
+            }
+            for t in tasks
+        ]), 200
 
-    # 2. CREATE A NEW TASK
+    # CREATE TASK
     @app.route("/tasks", methods=["POST"])
+    @jwt_required()
     def create_task():
-        data = request.get_json()
-        title = data.get("title")
-        if not title:
-            return jsonify({"error": "Title is required"}), 400
 
-        due_date = data.get("due_date") or None
+        if not is_manager():
+            return jsonify({"error": "Manager access required"}), 403
 
-        try:
-            new_task = Task(
-                title=title,
-                description=data.get("description", ""),
-                status=data.get("status", "Todo"),
-                priority=data.get("priority", "Normal"),
-                due_date=due_date,
-                created_at=datetime.now(),
-            )
-            db.session.add(new_task)
-            db.session.commit()
+        data = request.get_json() or {}
 
-            return jsonify({"message": "Task created", "task_id": new_task.task_id}), 201
+        if not data.get("title") or not data.get("assigned_to"):
+            return jsonify({
+                "error": "Title and team member are required"
+            }), 400
 
-        except Exception as e:
-            db.session.rollback()
-            print("POST /tasks error:", e)
-            return jsonify({"error": str(e)}), 500
+        member = db.session.get(User, data["assigned_to"])
 
-    # 3. UPDATE TASK
+        if not member or member.role != "MEMBER":
+            return jsonify({"error": "Invalid team member"}), 400
+
+        task = Task(
+            title=data["title"],
+            description=data.get("description", ""),
+            category=data.get("category", "Other"),
+            priority=data.get("priority", "MEDIUM"),
+            status="PENDING",
+            progress=0,
+            due_date=data.get("due_date") or None,
+            assigned_to=member.user_id,
+            assigned_by=int(get_jwt_identity())
+        )
+
+        db.session.add(task)
+        db.session.commit()
+
+        return jsonify({"message": "Task created"}), 201
+
+    # UPDATE TASK
     @app.route("/tasks/<int:task_id>", methods=["PUT"])
+    @jwt_required()
     def update_task(task_id):
-        data = request.get_json()
-        due_date = data.get("due_date") or None
 
-        try:
-            task = db.session.get(Task, task_id)
-            if not task:
-                return jsonify({"error": "Task not found"}), 404
+        task = db.session.get(Task, task_id)
 
-            task.title = data.get("title")
-            task.description = data.get("description", "")
-            task.status = data.get("status", "Todo")
-            task.priority = data.get("priority", "Normal")
-            task.due_date = due_date
+        if not task:
+            return jsonify({"error": "Task not found"}), 404
 
-            db.session.commit()
-            return jsonify({"message": "Task updated"}), 200
+        user_id = int(get_jwt_identity())
+        data = request.get_json() or {}
 
-        except Exception as e:
-            db.session.rollback()
-            print("PUT /tasks error:", e)
-            return jsonify({"error": str(e)}), 500
+        if is_manager():
+            if task.assigned_by != user_id:
+                return jsonify({"error": "Not your task"}), 403
 
-    # 4. DELETE TASK
+            task.title = data.get("title", task.title)
+            task.description = data.get("description", task.description)
+            task.category = data.get("category", task.category)
+            task.priority = data.get("priority", task.priority)
+            task.due_date = data.get("due_date") or None
+
+        else:
+            if task.assigned_to != user_id:
+                return jsonify({"error": "Not your task"}), 403
+
+            if "status" in data:
+                allowed = [
+                    "PENDING", "IN_PROGRESS", "TESTING", "COMPLETED"
+                ]
+                if data["status"] not in allowed:
+                    return jsonify({"error": "Invalid status"}), 400
+                task.status = data["status"]
+
+            if "progress" in data:
+                try:
+                    progress = int(data["progress"])
+                except (ValueError, TypeError):
+                    return jsonify({"error": "Invalid progress"}), 400
+
+                if not 0 <= progress <= 100:
+                    return jsonify({"error": "Progress must be 0-100"}), 400
+
+                task.progress = progress
+
+        db.session.commit()
+
+        return jsonify({"message": "Task updated"}), 200
+
+    # DELETE TASK
     @app.route("/tasks/<int:task_id>", methods=["DELETE"])
+    @jwt_required()
     def delete_task(task_id):
-        try:
-            task = db.session.get(Task, task_id)
-            if not task:
-                return jsonify({"error": "Task not found"}), 404
 
-            db.session.delete(task)
-            db.session.commit()
-            return jsonify({"message": "Task deleted"}), 200
+        if not is_manager():
+            return jsonify({"error": "Manager access required"}), 403
 
-        except Exception as e:
-            db.session.rollback()
-            print("DELETE /tasks error:", e)
-            return jsonify({"error": str(e)}), 500
+        task = db.session.get(Task, task_id)
+
+        if not task:
+            return jsonify({"error": "Task not found"}), 404
+
+        if task.assigned_by != int(get_jwt_identity()):
+            return jsonify({"error": "Not your task"}), 403
+
+        db.session.delete(task)
+        db.session.commit()
+
+        return jsonify({"message": "Task deleted"}), 200

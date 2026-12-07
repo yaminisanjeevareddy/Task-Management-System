@@ -35,8 +35,12 @@ export default function LoginPage() {
       localStorage.setItem("token", data.access_token);
       localStorage.setItem("user", JSON.stringify(data.user));
 
-      router.push("/dashboard");
-    } catch {
+if (data.user.role === "PROJECT_MANAGER") {
+  router.push("/manager");
+} else {
+  router.push("/member");
+}
+} catch {
       setError("Cannot connect to server. Make sure Flask is running on port 5000.");
       setLoading(false);
     }
